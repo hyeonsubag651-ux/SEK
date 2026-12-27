@@ -10,7 +10,7 @@ jobs:
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '8.9'
       - name: make project
         run: |
           P=app/src/main/java/com/kai/rec
@@ -18,16 +18,23 @@ jobs:
 
           cat > settings.gradle << 'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral(); maven { url 'https://jitpack.io' } } }
           include ':app'
           EOF
 
+          echo 'android.useAndroidX=true' > gradle.properties
+
           cat > app/build.gradle << 'EOF'
-          plugins { id 'com.android.application' version '8.5.2' }
+          plugins { id 'com.android.application' version '8.7.3' }
           android {
               namespace 'com.kai.rec'
-              compileSdk 34
+              compileSdk 35
+              packaging { resources { excludes += ['META-INF/INDEX.LIST', 'META-INF/*.kotlin_module', 'META-INF/io.netty.versions.properties', 'META-INF/{AL2.0,LGPL2.1}'] } }
               defaultConfig { applicationId 'com.kai.rec'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          dependencies {
+              implementation 'com.github.pedroSG94.RootEncoder:rtmp:2.6.6'
+              implementation 'com.github.pedroSG94.RootEncoder:common:2.6.6'
           }
           tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
           EOF
@@ -37,8 +44,10 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
               <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-              <application android:label="화면녹화" android:icon="@android:drawable/presence_video_online">
+              <application android:allowBackup="false" android:label="화면녹화" android:icon="@android:drawable/presence_video_online">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
@@ -52,7 +61,7 @@ jobs:
                       <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
                       <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
                   </service>
-                  <service android:name=".RecService" android:foregroundServiceType="mediaProjection"/>
+                  <service android:name=".RecService" android:foregroundServiceType="mediaProjection|microphone"/>
               </application>
           </manifest>
           EOF
@@ -85,11 +94,24 @@ jobs:
                   TextView t = new TextView(this);
                   t.setTextSize(18);
                   t.setText("1. 오디오 녹음/알림 허용 (앱 내부 소리용)\n2. 아래 버튼 → 접근성에서 '화면녹화' 켜기\n3. 빨간 동그라미 누르면 메뉴 나옴");
+                  EditText key = new EditText(this);
+                  key.setHint("유튜브 스트림 키 붙여넣기");
+                  key.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  android.content.SharedPreferences sp = getSharedPreferences("cfg", 0);
+                  key.setText(sp.getString("key", ""));
+                  Button save = new Button(this);
+                  save.setText("스트림 키 저장");
+                  save.setOnClickListener(v -> {
+                      sp.edit().putString("key", key.getText().toString().trim()).apply();
+                      Toast.makeText(this, "저장됨", Toast.LENGTH_SHORT).show();
+                  });
                   Button btn = new Button(this);
                   btn.setText("접근성 설정 열기");
                   btn.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
                   l.addView(t);
                   l.addView(btn);
+                  l.addView(key);
+                  l.addView(save);
                   setContentView(l);
                   requestPermissions(new String[]{"android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"}, 1);
               }
@@ -109,7 +131,8 @@ jobs:
                   if (b == null) startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), 1);
               }
               protected void onActivityResult(int req, int res, Intent data) {
-                  if (res == RESULT_OK) startForegroundService(new Intent(this, RecService.class).putExtra("code", res).putExtra("data", data));
+                  if (res == RESULT_OK) startForegroundService(new Intent(this, RecService.class).putExtra("code", res).putExtra("data", data)
+                          .putExtra("live", getIntent().getBooleanExtra("live", false)));
                   finish();
               }
           }
@@ -131,7 +154,7 @@ jobs:
               WindowManager.LayoutParams lp;
               LinearLayout root, menu;
               TextView bubble;
-              Button rec, pause, stop;
+              Button rec, live, mic, pause, stop;
               static BubbleService me;
               boolean closed;
 
@@ -150,6 +173,16 @@ jobs:
                   menu.setOrientation(LinearLayout.VERTICAL);
                   menu.setVisibility(View.GONE);
                   rec = button("● 녹화하기", () -> startActivity(new Intent(this, PermActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+                  live = button("🔴 방송 시작", () -> {
+                      if (getSharedPreferences("cfg", 0).getString("key", "").isEmpty())
+                          Toast.makeText(this, "앱 열어서 스트림 키부터 저장하셈", Toast.LENGTH_LONG).show();
+                      else startActivity(new Intent(this, PermActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("live", true));
+                  });
+                  mic = button("🎤 마이크 켜기", () -> {
+                      RecService.micOn = !RecService.micOn;
+                      if (RecService.me != null) RecService.me.notifyNote();
+                      update();
+                  });
                   pause = button("❚❚ 일시중지", () -> { if (RecService.me != null) RecService.me.togglePause(); });
                   stop = button("■ 끝내기", () -> { if (RecService.me != null) RecService.me.finishRec(); });
                   button("✕ 닫기", () -> { if (RecService.me != null) RecService.me.finishRec(); closed = true; update(); });
@@ -191,11 +224,16 @@ jobs:
                   g.setShape(GradientDrawable.OVAL);
                   g.setColor(paused ? 0xDDFF9800 : on ? 0xDDE53935 : 0xCC333333);
                   bubble.setBackground(g);
-                  boolean hide = on && !paused && getSystemService(android.app.NotificationManager.class).areNotificationsEnabled();
+                  boolean isLive = on && RecService.me.live;
+                  root.setAlpha(isLive ? 0.4f : 1f);
+                  boolean hide = on && !isLive && !paused && getSystemService(android.app.NotificationManager.class).areNotificationsEnabled();
                   root.setVisibility(closed || hide ? View.GONE : View.VISIBLE);
-                  bubble.setText(paused ? "❚❚" : on ? "■" : "●");
+                  bubble.setText(isLive ? "LIVE" : paused ? "❚❚" : on ? "■" : "●");
+                  bubble.setTextSize(isLive ? 12 : 20);
+                  live.setEnabled(!on);
+                  mic.setText(RecService.micOn ? "🔇 마이크 끄기" : "🎤 마이크 켜기");
                   rec.setEnabled(!on);
-                  pause.setEnabled(on);
+                  pause.setEnabled(on && !isLive);
                   stop.setEnabled(on);
                   pause.setText(paused ? "▶ 다시 녹화" : "❚❚ 일시중지");
               }
@@ -225,9 +263,17 @@ jobs:
           import android.view.Surface;
           import android.view.WindowManager;
           import android.widget.Toast;
+          import com.pedro.common.ConnectChecker;
+          import com.pedro.rtmp.rtmp.RtmpClient;
           import java.nio.ByteBuffer;
 
-          public class RecService extends Service {
+          public class RecService extends Service implements ConnectChecker {
+              static volatile boolean micOn;
+              boolean live;
+              RtmpClient rtmp;
+              AudioRecord micRec;
+              MediaFormat vFormat, aFormat;
+              long startUs, lastFrame;
               static RecService me;
               volatile boolean paused, running;
               volatile long pausedUs, pauseStart, resumeAt;
@@ -249,12 +295,21 @@ jobs:
               public int onStartCommand(Intent i, int flags, int id) {
                   if (i == null) return START_NOT_STICKY;
                   if ("pause".equals(i.getAction())) { if (me != null) togglePause(); else stopSelf(); return START_NOT_STICKY; }
+                  if ("mic".equals(i.getAction())) {
+                      if (me != null) { micOn = !micOn; notifyNote(); refresh(); } else stopSelf();
+                      return START_NOT_STICKY;
+                  }
                   if ("stop".equals(i.getAction())) { if (me != null) finishRec(); else stopSelf(); return START_NOT_STICKY; }
                   if (me != null) return START_NOT_STICKY;
                   try {
+                      live = i.getBooleanExtra("live", false);
+                      boolean granted = checkSelfPermission("android.permission.RECORD_AUDIO") == 0;
+                      if (live && !granted) throw new Exception("오디오 녹음 권한을 허용해야 함");
                       getSystemService(NotificationManager.class).createNotificationChannel(
                               new NotificationChannel("rec", "녹화", NotificationManager.IMPORTANCE_LOW));
-                      startForeground(1, note(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                      int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+                      if (granted && Build.VERSION.SDK_INT >= 30) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                      startForeground(1, note(), type);
 
                       projection = getSystemService(MediaProjectionManager.class)
                               .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
@@ -264,14 +319,14 @@ jobs:
 
                       DisplayMetrics m = new DisplayMetrics();
                       getSystemService(WindowManager.class).getDefaultDisplay().getRealMetrics(m);
-                      float s = Math.min(1f, 1080f / Math.min(m.widthPixels, m.heightPixels));
+                      float s = Math.min(1f, (live ? 720f : 1080f) / Math.min(m.widthPixels, m.heightPixels));
                       int w = (int) (m.widthPixels * s) / 16 * 16, h = (int) (m.heightPixels * s) / 16 * 16;
 
                       MediaFormat vf = MediaFormat.createVideoFormat("video/avc", w, h);
                       vf.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-                      vf.setInteger(MediaFormat.KEY_BIT_RATE, 8000000);
+                      vf.setInteger(MediaFormat.KEY_BIT_RATE, live ? 4500000 : 8000000);
                       vf.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
-                      vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+                      vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, live ? 2 : 1);
                       vf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100000);
                       video = MediaCodec.createEncoderByType("video/avc");
                       video.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -302,17 +357,22 @@ jobs:
                           Toast.makeText(this, "오디오 권한 없음: 소리 없이 녹화", Toast.LENGTH_LONG).show();
                       }
 
-                      ContentValues v = new ContentValues();
-                      v.put(MediaStore.Video.Media.DISPLAY_NAME, "rec_" + System.currentTimeMillis() + ".mp4");
-                      v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
-                      v.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/화면녹화");
-                      v.put(MediaStore.Video.Media.IS_PENDING, 1);
-                      uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
-                      file = getContentResolver().openFileDescriptor(uri, "rw");
-                      muxer = new MediaMuxer(file.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                      if (live) {
+                          rtmp = new RtmpClient(this);
+                      } else {
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.Video.Media.DISPLAY_NAME, "rec_" + System.currentTimeMillis() + ".mp4");
+                          v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                          v.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/화면녹화");
+                          v.put(MediaStore.Video.Media.IS_PENDING, 1);
+                          uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
+                          file = getContentResolver().openFileDescriptor(uri, "rw");
+                          muxer = new MediaMuxer(file.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                      }
 
                       display = projection.createVirtualDisplay("rec", w, h, m.densityDpi, 16, surface, null, null);
                       me = this;
+                      startUs = lastFrame = now();
                       running = true;
                       worker = new Thread(this::loop);
                       worker.start();
@@ -334,6 +394,7 @@ jobs:
                       while (running) {
                           if (audio != null) {
                               int n = capture.read(pcm, 0, pcm.length);
+                              mix(pcm, n);
                               if (n > 0 && !paused) {
                                   int in = audio.dequeueInputBuffer(10000);
                                   if (in >= 0) {
@@ -346,9 +407,35 @@ jobs:
                               Thread.sleep(10);
                           }
                           drain(video, true);
+                          if (live && now() - lastFrame > 500000) {
+                              lastFrame = now();
+                              display.setSurface(null);
+                              display.setSurface(surface);
+                          }
                       }
                   } catch (Exception e) {
                       new Handler(Looper.getMainLooper()).post(this::finishRec);
+                  }
+              }
+
+              void mix(byte[] pcm, int n) {
+                  if (!micOn) {
+                      if (micRec != null) { micRec.release(); micRec = null; }
+                      return;
+                  }
+                  if (micRec == null) {
+                      micRec = new AudioRecord(MediaRecorder.AudioSource.MIC, 44100, AudioFormat.CHANNEL_IN_STEREO,
+                              AudioFormat.ENCODING_PCM_16BIT, 65536);
+                      micRec.startRecording();
+                  }
+                  byte[] voice = new byte[pcm.length];
+                  int got = micRec.read(voice, 0, Math.max(n, 0), AudioRecord.READ_NON_BLOCKING);
+                  for (int k = 0; k + 1 < got; k += 2) {
+                      int a = (short) ((pcm[k] & 255) | (pcm[k + 1] << 8));
+                      int b = (short) ((voice[k] & 255) | (voice[k + 1] << 8));
+                      int sum = Math.max(-32768, Math.min(32767, a + b));
+                      pcm[k] = (byte) sum;
+                      pcm[k + 1] = (byte) (sum >> 8);
                   }
               }
 
@@ -357,10 +444,18 @@ jobs:
                   while (true) {
                       int out = codec.dequeueOutputBuffer(info, 0);
                       if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                          if (isVideo) vTrack = muxer.addTrack(codec.getOutputFormat());
-                          else aTrack = muxer.addTrack(codec.getOutputFormat());
-                          if (vTrack >= 0 && (audio == null || aTrack >= 0)) {
-                              muxer.start();
+                          if (isVideo) vFormat = codec.getOutputFormat();
+                          else aFormat = codec.getOutputFormat();
+                          if (vFormat != null && (audio == null || aFormat != null)) {
+                              if (live) {
+                                  rtmp.setVideoInfo(vFormat.getByteBuffer("csd-0"), vFormat.getByteBuffer("csd-1"), null);
+                                  rtmp.setAudioInfo(44100, true);
+                                  rtmp.connect("rtmps://a.rtmps.youtube.com:443/live2/" + getSharedPreferences("cfg", 0).getString("key", ""));
+                              } else {
+                                  vTrack = muxer.addTrack(vFormat);
+                                  if (aFormat != null) aTrack = muxer.addTrack(aFormat);
+                                  muxer.start();
+                              }
                               muxing = true;
                               keyFrame();
                           }
@@ -376,7 +471,20 @@ jobs:
                               if (isVideo) lastV = t; else lastA = t;
                               info.presentationTimeUs = t;
                               ByteBuffer buf = codec.getOutputBuffer(out);
-                              muxer.writeSampleData(isVideo ? vTrack : aTrack, buf, info);
+                              if (isVideo) lastFrame = now();
+                              if (live) {
+                                  buf.position(info.offset);
+                                  buf.limit(info.offset + info.size);
+                                  ByteBuffer copy = ByteBuffer.allocateDirect(info.size);
+                                  copy.put(buf);
+                                  copy.flip();
+                                  MediaCodec.BufferInfo c = new MediaCodec.BufferInfo();
+                                  c.set(0, info.size, Math.max(0, t - startUs), info.flags);
+                                  if (isVideo) rtmp.sendVideo(copy, c);
+                                  else rtmp.sendAudio(copy, c);
+                              } else {
+                                  muxer.writeSampleData(isVideo ? vTrack : aTrack, buf, info);
+                              }
                               if (isVideo) wrote = true;
                           }
                           codec.releaseOutputBuffer(out, false);
@@ -407,12 +515,16 @@ jobs:
                   refresh();
               }
 
+              void notifyNote() { getSystemService(NotificationManager.class).notify(1, note()); }
+
               Notification note() {
-                  return new Notification.Builder(this, "rec")
+                  Notification.Builder nb = new Notification.Builder(this, "rec");
+                  if (!live) nb.addAction(action(paused ? "다시 녹화" : "일시중지", "pause"));
+                  return nb
                           .setSmallIcon(android.R.drawable.presence_video_online)
-                          .setContentTitle(paused ? "녹화 일시중지됨" : "화면 녹화 중")
+                          .setContentTitle(paused ? "녹화 일시중지됨" : live ? "유튜브 방송 중" : "화면 녹화 중")
                           .setOngoing(true)
-                          .addAction(action(paused ? "다시 녹화" : "일시중지", "pause"))
+                          .addAction(action(micOn ? "마이크 끄기" : "마이크 켜기", "mic"))
                           .addAction(action("끝내기", "stop"))
                           .build();
               }
@@ -426,7 +538,10 @@ jobs:
                   if (me == null) return;
                   me = null;
                   running = false;
-                  try {
+                  if (live) {
+                      try { worker.join(2000); rtmp.disconnect(); } catch (Exception ignored) {}
+                      Toast.makeText(this, "방송 끝", Toast.LENGTH_SHORT).show();
+                  } else try {
                       worker.join(2000);
                       if (!wrote) throw new Exception();
                       muxer.stop();
@@ -447,16 +562,29 @@ jobs:
               void release() {
                   if (display != null) display.release();
                   if (capture != null) capture.release();
+                  if (micRec != null) micRec.release();
+                  if (live && rtmp != null) rtmp.disconnect();
                   if (audio != null) audio.release();
                   if (video != null) video.release();
                   if (surface != null) surface.release();
                   if (muxer != null) try { muxer.release(); } catch (Exception ignored) {}
                   if (projection != null) projection.stop();
                   try { if (file != null) file.close(); } catch (Exception ignored) {}
-                  display = null; capture = null; audio = null; video = null; surface = null; muxer = null; projection = null; file = null; uri = null;
+                  display = null; capture = null; audio = null; video = null; surface = null; muxer = null; projection = null; file = null; uri = null; micRec = null; rtmp = null; vFormat = aFormat = null; micOn = false;
                   vTrack = aTrack = -1; lastV = lastA = -1; pausedUs = resumeAt = 0;
                   paused = muxing = wrote = false; waitKey = true;
               }
+
+              public void onConnectionStarted(String url) {}
+              public void onConnectionSuccess() { ui("유튜브 연결됨!"); if (video != null) keyFrame(); }
+              public void onConnectionFailed(String reason) { ui("방송 연결 실패: " + reason); stopLive(); }
+              public void onNewBitrate(long bitrate) {}
+              public void onDisconnect() {}
+              public void onAuthError() { ui("스트림 키 확인하셈"); stopLive(); }
+              public void onAuthSuccess() {}
+
+              void ui(String text) { new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show()); }
+              void stopLive() { new Handler(Looper.getMainLooper()).post(this::finishRec); }
 
               void refresh() { if (BubbleService.me != null) BubbleService.me.update(); }
           }

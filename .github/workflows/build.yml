@@ -1,0 +1,462 @@
+name: build-apk
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: make project
+        run: |
+          P=app/src/main/java/com/kai/rec
+          mkdir -p $P app/src/main/res/xml
+
+          cat > settings.gradle << 'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle << 'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.kai.rec'
+              compileSdk 34
+              defaultConfig { applicationId 'com.kai.rec'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="화면녹화" android:icon="@android:drawable/presence_video_online">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".PermActivity" android:theme="@android:style/Theme.Translucent.NoTitleBar"
+                      android:taskAffinity="" android:excludeFromRecents="true"/>
+                  <service android:name=".BubbleService" android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
+                  </service>
+                  <service android:name=".RecService" android:foregroundServiceType="mediaProjection"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/acc.xml << 'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="false"/>
+          EOF
+
+          cat > $P/MainActivity.java << 'EOF'
+          package com.kai.rec;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setPadding(60, 200, 60, 60);
+                  TextView t = new TextView(this);
+                  t.setTextSize(18);
+                  t.setText("1. 오디오 녹음/알림 허용 (앱 내부 소리용)\n2. 아래 버튼 → 접근성에서 '화면녹화' 켜기\n3. 빨간 동그라미 누르면 메뉴 나옴");
+                  Button btn = new Button(this);
+                  btn.setText("접근성 설정 열기");
+                  btn.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  l.addView(t);
+                  l.addView(btn);
+                  setContentView(l);
+                  requestPermissions(new String[]{"android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"}, 1);
+              }
+          }
+          EOF
+
+          cat > $P/PermActivity.java << 'EOF'
+          package com.kai.rec;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Bundle;
+
+          public class PermActivity extends Activity {
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  if (b == null) startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), 1);
+              }
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (res == RESULT_OK) startForegroundService(new Intent(this, RecService.class).putExtra("code", res).putExtra("data", data));
+                  finish();
+              }
+          }
+          EOF
+
+          cat > $P/BubbleService.java << 'EOF'
+          package com.kai.rec;
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.*;
+
+          public class BubbleService extends AccessibilityService {
+              WindowManager wm;
+              WindowManager.LayoutParams lp;
+              LinearLayout root, menu;
+              TextView bubble;
+              Button rec, pause, stop;
+              static BubbleService me;
+
+              protected void onServiceConnected() {
+                  me = this;
+                  wm = getSystemService(WindowManager.class);
+                  float d = getResources().getDisplayMetrics().density;
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  bubble = new TextView(this);
+                  bubble.setGravity(Gravity.CENTER);
+                  bubble.setTextColor(Color.WHITE);
+                  bubble.setTextSize(20);
+                  root.addView(bubble, (int) (48 * d), (int) (48 * d));
+                  menu = new LinearLayout(this);
+                  menu.setOrientation(LinearLayout.VERTICAL);
+                  menu.setVisibility(View.GONE);
+                  rec = button("● 녹화하기", () -> startActivity(new Intent(this, PermActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+                  pause = button("❚❚ 일시중지", () -> { if (RecService.me != null) RecService.me.togglePause(); });
+                  stop = button("■ 끝내기", () -> { if (RecService.me != null) RecService.me.finishRec(); });
+                  root.addView(menu);
+                  lp = new WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.TOP | Gravity.LEFT;
+                  lp.y = 300;
+                  bubble.setOnTouchListener(new View.OnTouchListener() {
+                      float sx, sy; int ox, oy; boolean moved;
+                      public boolean onTouch(View v, MotionEvent e) {
+                          if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                              sx = e.getRawX(); sy = e.getRawY(); ox = lp.x; oy = lp.y; moved = false;
+                          } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                              float dx = e.getRawX() - sx, dy = e.getRawY() - sy;
+                              if (Math.abs(dx) > 15 || Math.abs(dy) > 15) moved = true;
+                              if (moved) { lp.x = ox + (int) dx; lp.y = oy + (int) dy; wm.updateViewLayout(root, lp); }
+                          } else if (e.getAction() == MotionEvent.ACTION_UP && !moved) {
+                              menu.setVisibility(menu.getVisibility() == View.GONE ? View.VISIBLE : View.GONE);
+                          }
+                          return true;
+                      }
+                  });
+                  wm.addView(root, lp);
+                  update();
+              }
+
+              Button button(String text, Runnable r) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(v -> { menu.setVisibility(View.GONE); r.run(); });
+                  menu.addView(b);
+                  return b;
+              }
+
+              void update() {
+                  boolean on = RecService.me != null, paused = on && RecService.me.paused;
+                  GradientDrawable g = new GradientDrawable();
+                  g.setShape(GradientDrawable.OVAL);
+                  g.setColor(paused ? 0xDDFF9800 : on ? 0xDDE53935 : 0xCC333333);
+                  bubble.setBackground(g);
+                  boolean hide = on && !paused && getSystemService(android.app.NotificationManager.class).areNotificationsEnabled();
+                  root.setVisibility(hide ? View.GONE : View.VISIBLE);
+                  bubble.setText(paused ? "❚❚" : on ? "■" : "●");
+                  rec.setEnabled(!on);
+                  pause.setEnabled(on);
+                  stop.setEnabled(on);
+                  pause.setText(paused ? "▶ 다시 녹화" : "❚❚ 일시중지");
+              }
+
+              public void onAccessibilityEvent(AccessibilityEvent e) {}
+              public void onInterrupt() {}
+              public void onDestroy() {
+                  if (root != null) wm.removeView(root);
+                  me = null;
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+          cat > $P/RecService.java << 'EOF'
+          package com.kai.rec;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ServiceInfo;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.util.DisplayMetrics;
+          import android.view.Surface;
+          import android.view.WindowManager;
+          import android.widget.Toast;
+          import java.nio.ByteBuffer;
+
+          public class RecService extends Service {
+              static RecService me;
+              volatile boolean paused, running;
+              volatile long pausedUs, pauseStart, resumeAt;
+              MediaProjection projection;
+              VirtualDisplay display;
+              MediaCodec video, audio;
+              AudioRecord capture;
+              MediaMuxer muxer;
+              Surface surface;
+              Thread worker;
+              int vTrack = -1, aTrack = -1;
+              boolean muxing, wrote, waitKey = true;
+              long lastV = -1, lastA = -1;
+              ParcelFileDescriptor file;
+              Uri uri;
+
+              public IBinder onBind(Intent i) { return null; }
+
+              public int onStartCommand(Intent i, int flags, int id) {
+                  if (i == null) return START_NOT_STICKY;
+                  if ("pause".equals(i.getAction())) { if (me != null) togglePause(); else stopSelf(); return START_NOT_STICKY; }
+                  if ("stop".equals(i.getAction())) { if (me != null) finishRec(); else stopSelf(); return START_NOT_STICKY; }
+                  if (me != null) return START_NOT_STICKY;
+                  try {
+                      getSystemService(NotificationManager.class).createNotificationChannel(
+                              new NotificationChannel("rec", "녹화", NotificationManager.IMPORTANCE_LOW));
+                      startForeground(1, note(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+
+                      projection = getSystemService(MediaProjectionManager.class)
+                              .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
+                      projection.registerCallback(new MediaProjection.Callback() {
+                          public void onStop() { finishRec(); }
+                      }, new Handler(Looper.getMainLooper()));
+
+                      DisplayMetrics m = new DisplayMetrics();
+                      getSystemService(WindowManager.class).getDefaultDisplay().getRealMetrics(m);
+                      float s = Math.min(1f, 1080f / Math.min(m.widthPixels, m.heightPixels));
+                      int w = (int) (m.widthPixels * s) / 16 * 16, h = (int) (m.heightPixels * s) / 16 * 16;
+
+                      MediaFormat vf = MediaFormat.createVideoFormat("video/avc", w, h);
+                      vf.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                      vf.setInteger(MediaFormat.KEY_BIT_RATE, 8000000);
+                      vf.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+                      vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+                      vf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100000);
+                      video = MediaCodec.createEncoderByType("video/avc");
+                      video.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                      surface = video.createInputSurface();
+                      video.start();
+
+                      if (checkSelfPermission("android.permission.RECORD_AUDIO") == 0) {
+                          AudioPlaybackCaptureConfiguration config = new AudioPlaybackCaptureConfiguration.Builder(projection)
+                                  .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                                  .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                                  .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                                  .build();
+                          capture = new AudioRecord.Builder()
+                                  .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                          .setSampleRate(44100).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
+                                  .setBufferSizeInBytes(65536)
+                                  .setAudioPlaybackCaptureConfig(config)
+                                  .build();
+                          MediaFormat af = MediaFormat.createAudioFormat("audio/mp4a-latm", 44100, 2);
+                          af.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+                          af.setInteger(MediaFormat.KEY_BIT_RATE, 128000);
+                          af.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192);
+                          audio = MediaCodec.createEncoderByType("audio/mp4a-latm");
+                          audio.configure(af, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                          audio.start();
+                          capture.startRecording();
+                      } else {
+                          Toast.makeText(this, "오디오 권한 없음: 소리 없이 녹화", Toast.LENGTH_LONG).show();
+                      }
+
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.Video.Media.DISPLAY_NAME, "rec_" + System.currentTimeMillis() + ".mp4");
+                      v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                      v.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/화면녹화");
+                      v.put(MediaStore.Video.Media.IS_PENDING, 1);
+                      uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
+                      file = getContentResolver().openFileDescriptor(uri, "rw");
+                      muxer = new MediaMuxer(file.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+
+                      display = projection.createVirtualDisplay("rec", w, h, m.densityDpi, 16, surface, null, null);
+                      me = this;
+                      running = true;
+                      worker = new Thread(this::loop);
+                      worker.start();
+                      refresh();
+                  } catch (Exception e) {
+                      Toast.makeText(this, "녹화 실패: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                      if (uri != null) getContentResolver().delete(uri, null, null);
+                      release();
+                      stopSelf();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              static long now() { return System.nanoTime() / 1000; }
+
+              void loop() {
+                  byte[] pcm = new byte[4096];
+                  try {
+                      while (running) {
+                          if (audio != null) {
+                              int n = capture.read(pcm, 0, pcm.length);
+                              if (n > 0 && !paused) {
+                                  int in = audio.dequeueInputBuffer(10000);
+                                  if (in >= 0) {
+                                      audio.getInputBuffer(in).put(pcm, 0, n);
+                                      audio.queueInputBuffer(in, 0, n, now() - n * 1000000L / 176400, 0);
+                                  }
+                              }
+                              drain(audio, false);
+                          } else {
+                              Thread.sleep(10);
+                          }
+                          drain(video, true);
+                      }
+                  } catch (Exception e) {
+                      new Handler(Looper.getMainLooper()).post(this::finishRec);
+                  }
+              }
+
+              void drain(MediaCodec codec, boolean isVideo) {
+                  MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                  while (true) {
+                      int out = codec.dequeueOutputBuffer(info, 0);
+                      if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                          if (isVideo) vTrack = muxer.addTrack(codec.getOutputFormat());
+                          else aTrack = muxer.addTrack(codec.getOutputFormat());
+                          if (vTrack >= 0 && (audio == null || aTrack >= 0)) {
+                              muxer.start();
+                              muxing = true;
+                              keyFrame();
+                          }
+                      } else if (out >= 0) {
+                          boolean config = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                          boolean ok = muxing && !paused && !config && info.size > 0 && info.presentationTimeUs >= resumeAt;
+                          if (ok && isVideo && waitKey) {
+                              if ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) waitKey = false;
+                              else ok = false;
+                          }
+                          if (ok) {
+                              long t = Math.max(info.presentationTimeUs - pausedUs, (isVideo ? lastV : lastA) + 1);
+                              if (isVideo) lastV = t; else lastA = t;
+                              info.presentationTimeUs = t;
+                              ByteBuffer buf = codec.getOutputBuffer(out);
+                              muxer.writeSampleData(isVideo ? vTrack : aTrack, buf, info);
+                              if (isVideo) wrote = true;
+                          }
+                          codec.releaseOutputBuffer(out, false);
+                      } else {
+                          return;
+                      }
+                  }
+              }
+
+              void keyFrame() {
+                  Bundle b = new Bundle();
+                  b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                  video.setParameters(b);
+              }
+
+              void togglePause() {
+                  if (paused) {
+                      resumeAt = now();
+                      pausedUs += resumeAt - pauseStart;
+                      waitKey = true;
+                      paused = false;
+                      keyFrame();
+                  } else {
+                      pauseStart = now();
+                      paused = true;
+                  }
+                  getSystemService(NotificationManager.class).notify(1, note());
+                  refresh();
+              }
+
+              Notification note() {
+                  return new Notification.Builder(this, "rec")
+                          .setSmallIcon(android.R.drawable.presence_video_online)
+                          .setContentTitle(paused ? "녹화 일시중지됨" : "화면 녹화 중")
+                          .setOngoing(true)
+                          .addAction(action(paused ? "다시 녹화" : "일시중지", "pause"))
+                          .addAction(action("끝내기", "stop"))
+                          .build();
+              }
+
+              Notification.Action action(String title, String name) {
+                  PendingIntent p = PendingIntent.getService(this, 0, new Intent(this, RecService.class).setAction(name), PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Action.Builder(null, title, p).build();
+              }
+
+              void finishRec() {
+                  if (me == null) return;
+                  me = null;
+                  running = false;
+                  try {
+                      worker.join(2000);
+                      if (!wrote) throw new Exception();
+                      muxer.stop();
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.Video.Media.IS_PENDING, 0);
+                      getContentResolver().update(uri, v, null, null);
+                      Toast.makeText(this, "갤러리에 저장됨!", Toast.LENGTH_SHORT).show();
+                  } catch (Exception e) {
+                      getContentResolver().delete(uri, null, null);
+                      Toast.makeText(this, "저장 실패", Toast.LENGTH_SHORT).show();
+                  }
+                  release();
+                  refresh();
+                  stopForeground(true);
+                  stopSelf();
+              }
+
+              void release() {
+                  if (display != null) display.release();
+                  if (capture != null) capture.release();
+                  if (audio != null) audio.release();
+                  if (video != null) video.release();
+                  if (surface != null) surface.release();
+                  if (muxer != null) try { muxer.release(); } catch (Exception ignored) {}
+                  if (projection != null) projection.stop();
+                  try { if (file != null) file.close(); } catch (Exception ignored) {}
+                  display = null; capture = null; audio = null; video = null; surface = null; muxer = null; projection = null; file = null; uri = null;
+                  vTrack = aTrack = -1; lastV = lastA = -1; pausedUs = resumeAt = 0;
+                  paused = muxing = wrote = false; waitKey = true;
+              }
+
+              void refresh() { if (BubbleService.me != null) BubbleService.me.update(); }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-recorder-apk
+          path: app/build/outputs/apk/debug/app-debug.apk

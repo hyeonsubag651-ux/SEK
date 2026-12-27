@@ -73,6 +73,10 @@ jobs:
           import android.widget.*;
 
           public class MainActivity extends Activity {
+              protected void onResume() {
+                  super.onResume();
+                  if (BubbleService.me != null) { BubbleService.me.closed = false; BubbleService.me.update(); }
+              }
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   LinearLayout l = new LinearLayout(this);
@@ -129,6 +133,7 @@ jobs:
               TextView bubble;
               Button rec, pause, stop;
               static BubbleService me;
+              boolean closed;
 
               protected void onServiceConnected() {
                   me = this;
@@ -147,6 +152,7 @@ jobs:
                   rec = button("● 녹화하기", () -> startActivity(new Intent(this, PermActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
                   pause = button("❚❚ 일시중지", () -> { if (RecService.me != null) RecService.me.togglePause(); });
                   stop = button("■ 끝내기", () -> { if (RecService.me != null) RecService.me.finishRec(); });
+                  button("✕ 닫기", () -> { if (RecService.me != null) RecService.me.finishRec(); closed = true; update(); });
                   root.addView(menu);
                   lp = new WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                           WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
@@ -186,7 +192,7 @@ jobs:
                   g.setColor(paused ? 0xDDFF9800 : on ? 0xDDE53935 : 0xCC333333);
                   bubble.setBackground(g);
                   boolean hide = on && !paused && getSystemService(android.app.NotificationManager.class).areNotificationsEnabled();
-                  root.setVisibility(hide ? View.GONE : View.VISIBLE);
+                  root.setVisibility(closed || hide ? View.GONE : View.VISIBLE);
                   bubble.setText(paused ? "❚❚" : on ? "■" : "●");
                   rec.setEnabled(!on);
                   pause.setEnabled(on);
